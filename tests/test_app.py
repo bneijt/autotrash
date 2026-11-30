@@ -1,9 +1,12 @@
 import datetime
 import os
 import random
+import stat
 import sys
 import tempfile
 from typing import Dict, Optional
+
+import pytest
 
 from autotrash import app
 
@@ -61,7 +64,7 @@ def mock_get_modified_time(path: str) -> datetime.datetime:
 
 def mock_purge(trash_directory, trash_name, dryrun):
     file_info_map[trash_name]["deleted"] = True
-    return
+    return True
 
 
 class FsStat:
@@ -217,6 +220,72 @@ def test_unreadable_trash_info_does_not_stop_its_trash_directory(tmp_path, monke
     assert app.cli() == 0
     assert os.listdir(trash / "info") == ["new-half-written.trashinfo"]
     assert os.listdir(trash / "files") == ["new-half-written"]
+
+
+# a tree holding a read-only directory, such as a Go module cache, can't be removed without
+# changing permissions, which autotrash leaves alone: the tree keeps its .trashinfo instead of
+# staying in the trash with nothing naming it, and the exit status is 1
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can remove entries of read-only directories")
+def test_a_tree_that_cannot_be_removed_keeps_its_trash_info(tmp_path, monkeypatch):
+    trash = tmp_path / "Trash"
+    (trash / "info").mkdir(parents=True)
+    package = trash / "files" / "gomodcache" / "mod" / "pkg"
+    package.mkdir(parents=True)
+    sixty_days_ago = datetime.datetime.now() - datetime.timedelta(days=60)
+    (trash / "info" / "gomodcache.trashinfo").write_text(
+        f"[Trash Info]\nPath=/x/gomodcache\nDeletionDate={sixty_days_ago:%Y-%m-%dT%H:%M:%S}\n"
+    )
+    (package / "a.go").write_text("a")
+    os.chmod(package / "a.go", 0o444)
+    os.chmod(package, 0o555)
+    monkeypatch.setattr(sys, "argv", ["autotrash", "--trash-path", str(trash), "-d", "29"])
+
+    try:
+        assert app.cli() == 1
+        assert os.listdir(trash / "info") == ["gomodcache.trashinfo"]
+        assert os.listdir(package) == ["a.go"]
+        assert stat.S_IMODE(os.stat(package).st_mode) == 0o555
+        assert stat.S_IMODE(os.stat(package / "a.go").st_mode) == 0o444
+    finally:
+        os.chmod(package, 0o755)
+
+
+# an item still there after its removal keeps its .trashinfo, counts as a failure and frees
+# nothing toward --delete, so the next oldest item is purged in its place
+def test_an_item_left_after_its_removal_keeps_its_trash_info(tmp_path, monkeypatch):
+    trash = tmp_path / "Trash"
+    (trash / "info").mkdir(parents=True)
+    (trash / "files").mkdir()
+    for name, days_old in [("stuck", 60), ("old", 30), ("new", 1)]:
+        deleted = datetime.datetime.now() - datetime.timedelta(days=days_old)
+        (trash / "info" / f"{name}.trashinfo").write_text(
+            f"[Trash Info]\nPath=/x/{name}\nDeletionDate={deleted:%Y-%m-%dT%H:%M:%S}\n"
+        )
+    (trash / "files" / "stuck").mkdir()
+    (trash / "files" / "old").write_text("x")
+    (trash / "files" / "new").write_text("x")
+    # rmtree reports what it can't remove through on_remove_error, then returns
+    monkeypatch.setattr(app.shutil, "rmtree", lambda *args, **kwargs: None)
+
+    os_access = app.OsAccess()
+    os_access.get_file_names = app.get_file_names
+    os_access.get_cur_time = app.get_cur_time
+    os_access.get_trash_info_date = app.get_trash_info_date
+    os_access.get_modified_time = app.get_modified_time
+    os_access.purge = app.purge
+    # 1 MiB per item: its file and its .trashinfo
+    os_access.get_consumed_size = lambda path: 512 * 1024
+    options = OptionsClass()
+    options.days = 0
+    options.delete = 1
+    options.dryrun = False
+    stats = app.StatsClass()
+
+    assert app.process_path(str(trash / "info"), options, stats, os_access) == 0
+    assert sorted(os.listdir(trash / "info")) == ["new.trashinfo", "stuck.trashinfo"]
+    assert sorted(os.listdir(trash / "files")) == ["new", "stuck"]
+    assert stats.failures == 1
+    assert stats.deleted_files == 1
 
 
 # -------- original tests ----------
