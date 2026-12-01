@@ -93,7 +93,8 @@ This program follows the usual GNU command line syntax, with long options  start
 :   Show the version of program.
 
 
-The exit status of **autotrash** will be 1 if a corrupt trashinfo file is found.
+The exit status of **autotrash** will be 1 if a file in the trash could not be removed. Its
+trashinfo file is then kept, so a later run tries again.
 
 # EXAMPLES
 
