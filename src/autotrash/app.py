@@ -87,7 +87,11 @@ def real_file_name(trash_name: str) -> str:
 
 
 def purge(trash_directory, trash_name, dryrun):
-    """Purge the file behind the trash file fname"""
+    """Purge the file behind the trash file trash_name, then the trash file itself.
+
+    Returns whether both are gone. The trash file stays while its file is still there,
+    so a later run finds the whole item again.
+    """
     assert os.path.exists(trash_name)
     target = real_file_name(trash_name)
     if dryrun:
@@ -117,6 +121,11 @@ def purge(trash_directory, trash_name, dryrun):
         else:
             logging.log(VERBOSE, "Ignore non-existing file %s", target)
 
+    if os.path.lexists(target):
+        # Removing the trash file now would leave what remains of the item in the trash
+        # with nothing naming it, so no later run would look at it again.
+        logging.error('Failed to remove "%s", keeping "%s" for a later run', target, trash_name)
+        return False
     os.unlink(trash_name)
     return True
 
@@ -381,8 +390,11 @@ def process_path(trash_info_path, options, stats, os_access) -> int:
         if (
             options.days and file_info["age_days"] > options.days
         ) or stats.deleted_size < deleted_target:
-            os_access.purge(options.trash_path, file_info["trash_info"], options.dryrun)
-            if deleted_target or options.stat:
+            purged = os_access.purge(options.trash_path, file_info["trash_info"], options.dryrun)
+            if not purged and not options.dryrun:
+                # The item is still in the trash, so it freed nothing toward --delete
+                stats.failures += 1
+            elif deleted_target or options.stat:
                 stats.deleted_size += file_info["size"]
                 stats.deleted_files += 1
         elif options.verbose:
